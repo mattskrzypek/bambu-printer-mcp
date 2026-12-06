@@ -14,7 +14,7 @@ const printerModule = new URL("../dist/printers/bambu.js", import.meta.url).href
 const ONE_TRAY = { connected: true, model: "P2S", status: "IDLE",
   ams: { tray_now: "255", ams: [{ id: "0", tray: [{ id: "0", state: 11, tray_info_idx: "GFL99", tray_type: "PLA", tray_color: "FFFFFFFF", remain: -1 }] }] } };
 
-async function inventoryFixture(t, { binary, profiles, slicerType = "bambustudio", override = false, missing = false, invalidDirectory = false, status = ONE_TRAY, colourCodes, tool = "get_printer_filaments", args = {} }) {
+async function inventoryFixture(t, { binary, profiles, slicerType = "bambustudio", override = false, missing = false, invalidDirectory = false, status = ONE_TRAY, colourCodes, tool = "get_printer_filaments", args = {}, userPresets }) {
   const root = await trackedMkdtemp(path.join(os.tmpdir(), "bambu-filament-inventory-"));
   const client = new Client({ name: "filament-inventory-test", version: "1" });
   t.after(async () => {
@@ -32,6 +32,11 @@ async function inventoryFixture(t, { binary, profiles, slicerType = "bambustudio
   await fs.writeFile(path.join(filamentDir, "Generic PLA @base.json"), JSON.stringify({ name: "Generic PLA @base", filament_id: "GFL99" }));
   const expectedProfile = path.join(filamentDir, "Generic PLA @BBL P2S.json");
   await fs.writeFile(expectedProfile, JSON.stringify({ name: "Generic PLA @BBL P2S", inherits: "Generic PLA @base" }));
+  const userRoot = path.join(root, "user");
+  for (const [relative, data] of Object.entries(userPresets ?? {})) {
+    await fs.mkdir(path.dirname(path.join(userRoot, relative)), { recursive: true });
+    await fs.writeFile(path.join(userRoot, relative), JSON.stringify(data));
+  }
   if (invalidDirectory) {
     await fs.rm(filamentDir, { recursive: true });
     await fs.writeFile(filamentDir, "not a profile directory");
@@ -53,6 +58,7 @@ async function inventoryFixture(t, { binary, profiles, slicerType = "bambustudio
       BAMBU_MODEL: "p2s", BAMBU_PRINTER_MODEL: "p2s",
       SLICER_TYPE: slicerType, SLICER_PATH: executable, BAMBU_STUDIO_PATH: "",
       BAMBU_PROFILES_ROOT: missing ? path.join(root, "missing-profiles") : override ? profilesRoot : "",
+      BAMBU_SLICER_PROFILE_DIRS: userPresets ? userRoot : "",
     },
     stderr: "pipe",
   });
@@ -79,6 +85,44 @@ for (const [name, options] of [
     assert.equal(inventory.recommended.load_filaments, inventory.trays[0].resolved_profile_path);
   });
 }
+
+const VENDOR_TRAY = { ...ONE_TRAY, ams: { tray_now: "255", ams: [{ id: "0", tray: [{ id: "0", state: 11, tray_info_idx: "VND001", tray_type: "PLA", tray_color: "161616FF", remain: -1 }] }] } };
+
+function vendorPreset(nozzle) {
+  // A user filament preset as Bambu Studio saves it: standalone, no "type", one file per nozzle, all sharing the vendor's filament_id.
+  return { name: `Vendor PLA @Bambu Lab P2S ${nozzle} nozzle`, from: "User", inherits: "", filament_id: "VND001", filament_type: ["PLA"], compatible_printers: [`Bambu Lab P2S ${nozzle} nozzle`] };
+}
+
+test("filament inventory resolves a spool to the user preset made for this printer and nozzle", async t => {
+  const userPresets = Object.fromEntries(["0.2", "0.4", "0.6", "0.8"].map(nozzle =>
+    [`filament/base/Vendor PLA @Bambu Lab P2S ${nozzle} nozzle.json`, vendorPreset(nozzle)]));
+  const { inventory } = await inventoryFixture(t, {
+    binary: "prefix/bin/bambu-studio", profiles: "prefix/share/BambuStudio/profiles", status: VENDOR_TRAY, userPresets,
+  });
+  assert.equal(inventory.summary.resolved_profile_slots, 1);
+  assert.equal(path.basename(inventory.trays[0].resolved_profile_path), "Vendor PLA @Bambu Lab P2S 0.4 nozzle.json");
+  assert.equal(inventory.trays[0].profile_resolution, "exact-model-nozzle");
+  assert.equal(inventory.trays[0].match_confidence, "high");
+});
+
+test("filament inventory keeps the bundled profile when a user preset shares its filament_id", async t => {
+  const { inventory, expectedProfile } = await inventoryFixture(t, {
+    binary: "prefix/bin/bambu-studio", profiles: "prefix/share/BambuStudio/profiles",
+    userPresets: { "filament/My PLA.json": { name: "My PLA", from: "User", inherits: "", filament_id: "GFL99", compatible_printers: ["Bambu Lab P2S 0.4 nozzle"] } },
+  });
+  assert.equal(await fs.realpath(inventory.trays[0].resolved_profile_path), await fs.realpath(expectedProfile));
+  assert.equal(inventory.trays[0].profile_resolution, "model");
+});
+
+test("filament inventory does not offer a user preset made only for another printer", async t => {
+  const { inventory } = await inventoryFixture(t, {
+    binary: "prefix/bin/bambu-studio", profiles: "prefix/share/BambuStudio/profiles", status: VENDOR_TRAY,
+    userPresets: { "filament/base/Vendor PLA @Bambu Lab X1 Carbon 0.4 nozzle.json": { ...vendorPreset("0.4"), name: "Vendor PLA @Bambu Lab X1 Carbon 0.4 nozzle", compatible_printers: ["Bambu Lab X1 Carbon 0.4 nozzle"] } },
+  });
+  assert.equal(inventory.summary.resolved_profile_slots, 0);
+  assert.equal(inventory.trays[0].resolved_profile_path, null);
+  assert.equal(inventory.trays[0].profile_resolution, "unresolved");
+});
 
 test("filament inventory does not borrow profiles when its explicit root is missing", async t => {
   const { inventory } = await inventoryFixture(t, {

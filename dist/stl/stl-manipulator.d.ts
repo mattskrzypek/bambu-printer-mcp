@@ -27,6 +27,7 @@ export declare const SLICER_TYPES: readonly ["bambustudio", "orcaslicer", "orcas
 export type SlicerType = typeof SLICER_TYPES[number];
 export declare function normalizeSlicerType(rawSlicerType: string): SlicerType;
 export declare function isBambuCompatibleSlicer(slicerType: SlicerType): boolean;
+export declare function configuredBambuProfileDirs(): string[];
 export interface BambuSliceOptions {
     /** The request's own cancellation: aborting it stops the slicer (the MCP client cancelled the call). */
     signal?: AbortSignal;

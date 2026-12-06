@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Slice with Bambu Studio user presets that have no `type` key. The GUI saves user filament and process presets without one (it infers the kind from the folder), so a standalone preset (empty `inherits`) reached the CLI untyped and was refused as "unknown config type". Flattened and standalone overlay profiles now carry the type of their slot; the user's preset files are never modified. Validation: Bambu Studio 02.09.01.70 on Linux sliced three real P2S user presets (two standalone, one inherited) that previously failed; no print was started.
+- `get_printer_filaments` resolves AMS spools whose `tray_info_idx` belongs to a user preset in `BAMBU_SLICER_PROFILE_DIRS` (bundled profiles still take precedence). Among presets sharing a filament ID it chooses by `compatible_printers`: this printer and nozzle, then this printer at any nozzle, then a preset naming no printer; one made only for other printers is not offered. Previously these spools were `unresolved`, and same-ID nozzle variants were not distinguished. Validation: a live P2S (read-only status) resolved all five loaded spools, four to the exact 0.4 mm user preset.
+
 ## [1.1.108] – 2026-12-02
 
 - Update the locked WebSocket dependency to ws 8.23.1 for GHSA-37g9-w4hg-h9qr, which bounds automatic pong responses to prevent memory exhaustion from a flooding peer.

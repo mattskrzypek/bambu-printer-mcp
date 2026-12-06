@@ -187,6 +187,76 @@ test("STLManipulator flattening uses the active slicer_path profile root", async
   assert.doesNotMatch(loadSettings, /Contents\/Resources\/profiles\/BBL\/machine/);
 });
 
+test("STLManipulator gives a standalone user filament without a type key the type the CLI requires", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("fake BambuStudio executable is a POSIX shell shim");
+    return;
+  }
+  const tempDir = await trackedMkdtemp(path.join(os.tmpdir(), "user-filament-type-"));
+  const profilesRoot = path.join(tempDir, "profiles");
+  const bbl = path.join(profilesRoot, "BBL");
+  const slicerPath = path.join(tempDir, "bin", "bambu-studio");
+  const argsFile = path.join(tempDir, "slicer-args.txt");
+  const originalEnv = Object.fromEntries(["BAMBU_CLI_FLATTEN", "BAMBU_SLICER_PROFILE_DIRS", "BAMBU_PROFILES_ROOT", "SLICER_PATH"].map(key => [key, process.env[key]]));
+  t.after(async () => {
+    for (const [key, value] of Object.entries(originalEnv)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await fs.rm(tempDir, { recursive: true, force: true });
+  });
+  for (const sub of ["machine", "process", "filament"]) await fs.mkdir(path.join(bbl, sub), { recursive: true });
+  await writeCliConfig(bbl);
+  await writeProfile(bbl, "machine", {
+    name: "Bambu Lab TEST 0.4 nozzle", inherits: null, printer_model: "Bambu Lab TEST",
+    default_print_profile: "0.20mm @TEST", default_filament_profile: ["PLA @TEST"],
+    nozzle_diameter: ["0.4"], default_nozzle_volume_type: ["Standard"],
+  });
+  await writeProfile(bbl, "process", { name: "0.20mm @TEST", inherits: null, layer_height: 0.2 });
+  await writeProfile(bbl, "filament", { name: "PLA @TEST", inherits: null, filament_type: ["PLA"] });
+  // As Bambu Studio's GUI saves a standalone user preset: no "type", empty inherits.
+  const userFilament = path.join(tempDir, "user", "filament", "base", "Vendor PLA @Bambu Lab TEST 0.4 nozzle.json");
+  await fs.mkdir(path.dirname(userFilament), { recursive: true });
+  await fs.writeFile(userFilament, JSON.stringify({
+    name: "Vendor PLA @Bambu Lab TEST 0.4 nozzle", from: "User", inherits: "", filament_id: "VND001",
+    filament_type: ["PLA"], nozzle_temperature: ["215"],
+  }));
+
+  const fixturePath = path.join(tempDir, "fixture.3mf");
+  await fs.writeFile(fixturePath, await new JSZip().file("fixture.txt", "fake 3mf").generateAsync({ type: "nodebuffer" }));
+  await fs.mkdir(path.dirname(slicerPath), { recursive: true });
+  await fs.writeFile(slicerPath, [
+    "#!/bin/sh",
+    `: > ${shQuote(argsFile)}`,
+    "outdir=''; export_name=''",
+    "while [ \"$#\" -gt 0 ]; do",
+    `  printf '%s\\n' "$1" >> ${shQuote(argsFile)}`,
+    "  case \"$1\" in --outputdir) shift; outdir=\"$1\";; --export-3mf) shift; export_name=\"$1\";; esac",
+    "  shift",
+    "done",
+    "mkdir -p \"$outdir\"",
+    `cp ${shQuote(fixturePath)} "$outdir/$export_name"`,
+    "",
+  ].join("\n"), { mode: 0o755 });
+
+  process.env.BAMBU_CLI_FLATTEN = "true";
+  process.env.BAMBU_SLICER_PROFILE_DIRS = path.join(tempDir, "user");
+  process.env.BAMBU_PROFILES_ROOT = profilesRoot;
+  process.env.SLICER_PATH = slicerPath;
+
+  const manipulator = new STLManipulator(path.join(tempDir, "slice-out"));
+  await manipulator.sliceSTL(SAMPLE_STL, "bambustudio", slicerPath, undefined, undefined, "Bambu Lab TEST 0.4 nozzle",
+    { uptodate: true, loadFilaments: userFilament });
+
+  const args = (await fs.readFile(argsFile, "utf8")).trim().split("\n");
+  const filamentArg = args[args.indexOf("--load-filaments") + 1];
+  assert.ok(filamentArg, "slicer should receive --load-filaments");
+  const sent = JSON.parse(await fs.readFile(filamentArg, "utf8"));
+  assert.equal(sent.type, "filament");
+  assert.deepEqual(sent.nozzle_temperature, ["215"], "the preset's own settings are kept");
+  const original = JSON.parse(await fs.readFile(userFilament, "utf8"));
+  assert.equal(original.type, undefined, "the user's preset file is not modified");
+});
+
 test("inherits chain: child wins on key collision, root parent fills the rest", async () => {
   const { root, bbl } = await makeSyntheticTree();
 
@@ -256,6 +326,44 @@ test("inherits chain: child wins on key collision, root parent fills the rest", 
 
   // nozzle_volume_type derived as array from default_nozzle_volume_type
   assert.deepEqual(flat.nozzle_volume_type, ["Standard"]);
+});
+
+test("standalone user presets without a type key flatten with the type their folder implies", async () => {
+  const { root, bbl } = await makeSyntheticTree();
+  await writeProfile(bbl, "machine", {
+    name: "Bambu Lab TEST 0.4 nozzle",
+    inherits: null,
+    printer_model: "Bambu Lab TEST",
+    nozzle_diameter: ["0.4"],
+    default_nozzle_volume_type: ["Standard"],
+  });
+  // Bambu Studio's GUI saves user presets without "type" (it infers it from
+  // the folder) and a standalone one with an empty inherits; the CLI rejects
+  // such a file as "unknown config type".
+  const userRoot = await trackedMkdtemp(path.join(os.tmpdir(), "flatten-user-"));
+  for (const sub of ["process", "filament"]) await fs.mkdir(path.join(userRoot, sub, "base"), { recursive: true });
+  await fs.writeFile(path.join(userRoot, "process", "My 0.20mm.json"), JSON.stringify({
+    name: "My 0.20mm", from: "User", inherits: "", layer_height: "0.2",
+  }));
+  await fs.writeFile(path.join(userRoot, "filament", "base", "Vendor PLA @Bambu Lab TEST 0.4 nozzle.json"), JSON.stringify({
+    name: "Vendor PLA @Bambu Lab TEST 0.4 nozzle", from: "User", inherits: "", filament_id: "VND001", filament_type: ["PLA"],
+  }));
+
+  const tempDir = await trackedMkdtemp(path.join(os.tmpdir(), "flat-out-"));
+  const result = await flattenForCli({
+    machineLeaf: "Bambu Lab TEST 0.4 nozzle",
+    processLeaf: "My 0.20mm",
+    filamentLeaves: ["Vendor PLA @Bambu Lab TEST 0.4 nozzle"],
+    profilesRoot: root,
+    userProfileRoots: [userRoot],
+    tempDir,
+  });
+
+  const processFlat = JSON.parse(await fs.readFile(result.processPath, "utf8"));
+  const filamentFlat = JSON.parse(await fs.readFile(result.filamentPaths[0], "utf8"));
+  assert.equal(processFlat.type, "process");
+  assert.equal(filamentFlat.type, "filament");
+  assert.deepEqual(filamentFlat.filament_type, ["PLA"], "the preset's own settings are kept");
 });
 
 test("inherits cycle is detected and reported", async () => {

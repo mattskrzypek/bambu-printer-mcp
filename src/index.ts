@@ -44,6 +44,7 @@ import {
   SLICER_TYPES,
   normalizeSlicerType,
   SlicerRunError,
+  configuredBambuProfileDirs,
   type BambuSliceOptions,
   type SlicerType,
 } from "./stl/stl-manipulator.js";
@@ -83,6 +84,7 @@ import { isStatusOnlyModel, statusOnlyDisplayName, statusOnlyModelFromSerial, st
 import { isDualNozzleModel } from "./safety/limits.js";
 import { withPrinterOperation, withPrintSnapshot, uniquePrintName } from "./safety/artifact.js";
 import { detectProfilesRoot } from "./slicer/profile-flatten.js";
+import { profileJsonFiles } from "./slicer/profile-files.js";
 import { bambuPrinterInfo, bambuSliceCapabilities } from "./counterpart/info.js";
 import { DISCOVER_OUTPUT_SCHEMA, discoverBambu } from "./counterpart/discovery.js";
 import { SETUP_FIELDS_OUTPUT_SCHEMA, bambuSetupFields, slicerSetup, type SlicerSetup } from "./counterpart/setup.js";
@@ -334,9 +336,13 @@ const FILAMENT_MODEL_CODES: Record<string, string> = {
   x2d: "X2D",
 };
 
+type UserFilamentProfile = { path: string; compatiblePrinters: string[] };
+
 type FilamentProfileIndex = {
   byName: Map<string, string>;
   baseNameByFilamentId: Map<string, string>;
+  /** User presets from BAMBU_SLICER_PROFILE_DIRS by filament_id, in scan order (one per nozzle variant, typically). */
+  userByFilamentId: Map<string, UserFilamentProfile[]>;
 };
 
 type PrinterFilamentInventory = {
@@ -429,16 +435,46 @@ function colourNames(): ColourNames {
   return names;
 }
 
+/** User filament presets (configured slicer profile directories) indexed by filament_id. */
+function buildUserFilamentIndex(): Map<string, UserFilamentProfile[]> {
+  const index = new Map<string, UserFilamentProfile[]>();
+  for (const root of configuredBambuProfileDirs()) {
+    let files: string[];
+    try {
+      files = profileJsonFiles(path.join(root, "filament"));
+    } catch {
+      continue; // An unreadable user folder must not hide AMS inventory.
+    }
+    for (const filePath of files) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+        const filamentId = typeof parsed?.filament_id === "string" ? parsed.filament_id.trim() : "";
+        if (!filamentId) continue;
+        const compatiblePrinters = Array.isArray(parsed?.compatible_printers)
+          ? parsed.compatible_printers.filter((printer: unknown): printer is string => typeof printer === "string")
+          : [];
+        const entries = index.get(filamentId) ?? [];
+        entries.push({ path: filePath, compatiblePrinters });
+        index.set(filamentId, entries);
+      } catch {
+        // Ignore malformed or non-profile JSON files.
+      }
+    }
+  }
+  return index;
+}
+
 function buildFilamentProfileIndex(): FilamentProfileIndex {
   const byName = new Map<string, string>();
   const baseNameByFilamentId = new Map<string, string>();
+  const userByFilamentId = buildUserFilamentIndex();
   let filamentProfileDir: string;
   try {
     const { slicerType, slicerPath } = resolveSlicerConfig(undefined);
     filamentProfileDir = path.join(detectProfilesRoot(slicerPath, slicerType), "BBL", "filament");
   } catch {
     // Profile suggestions are optional; invalid slicer configuration must not hide AMS inventory.
-    return { byName, baseNameByFilamentId };
+    return { byName, baseNameByFilamentId, userByFilamentId };
   }
 
   let profileEntries: string[];
@@ -446,7 +482,7 @@ function buildFilamentProfileIndex(): FilamentProfileIndex {
     profileEntries = fs.readdirSync(filamentProfileDir);
   } catch {
     // Ignore unavailable profile suggestions while keeping live inventory readable.
-    return { byName, baseNameByFilamentId };
+    return { byName, baseNameByFilamentId, userByFilamentId };
   }
 
   for (const entry of profileEntries) {
@@ -471,7 +507,7 @@ function buildFilamentProfileIndex(): FilamentProfileIndex {
     }
   }
 
-  return { byName, baseNameByFilamentId };
+  return { byName, baseNameByFilamentId, userByFilamentId };
 }
 
 function getFilamentProfileIndex(): FilamentProfileIndex {
@@ -480,6 +516,36 @@ function getFilamentProfileIndex(): FilamentProfileIndex {
   }
 
   return filamentProfileIndexCache;
+}
+
+/**
+ * Pick among user presets sharing a filament_id by their compatible_printers:
+ * this printer and nozzle first, then this printer at any nozzle, then a preset
+ * that names no printer. A preset made only for other printers is not offered.
+ */
+function resolveUserFilamentProfile(
+  entries: UserFilamentProfile[],
+  bambuModel?: string,
+  nozzleDiameter?: string
+): {
+  baseName: string | null;
+  paths: string[];
+  resolution: "exact-model-nozzle" | "model" | "generic" | "unresolved";
+} {
+  const preset = bambuModel ? BAMBU_MODEL_PRESETS[bambuModel] : undefined;
+  const machineName = preset && nozzleDiameter ? preset(nozzleDiameter) : undefined;
+  const modelPrefix = preset ? preset("0.4").replace(/ 0\.4 nozzle$/, " ") : undefined;
+  const tiers: [UserFilamentProfile[], "exact-model-nozzle" | "model" | "generic"][] = [
+    [machineName ? entries.filter(entry => entry.compatiblePrinters.includes(machineName)) : [], "exact-model-nozzle"],
+    [modelPrefix ? entries.filter(entry => entry.compatiblePrinters.some(printer => printer.startsWith(modelPrefix) && printer.endsWith(" nozzle"))) : [], "model"],
+    [entries.filter(entry => entry.compatiblePrinters.length === 0), "generic"],
+  ];
+  for (const [matches, resolution] of tiers) {
+    if (matches.length === 0) continue;
+    const paths = matches.map(entry => entry.path);
+    return { baseName: path.basename(paths[0], ".json"), paths, resolution };
+  }
+  return { baseName: null, paths: [], resolution: "unresolved" };
 }
 
 function resolveFilamentProfileCandidates(
@@ -494,7 +560,7 @@ function resolveFilamentProfileCandidates(
   const index = getFilamentProfileIndex();
   const baseName = index.baseNameByFilamentId.get(trayInfoIdx) || null;
   if (!baseName) {
-    return { baseName: null, paths: [], resolution: "unresolved" };
+    return resolveUserFilamentProfile(index.userByFilamentId.get(trayInfoIdx) ?? [], bambuModel, nozzleDiameter);
   }
 
   const bareName = baseName.replace(/\s*@base$/, "");
