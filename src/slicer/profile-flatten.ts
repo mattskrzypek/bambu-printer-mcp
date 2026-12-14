@@ -98,7 +98,7 @@ interface IndexedProfile {
 }
 
 /** Name index plus unreadable JSON files, reported when a name is missing. */
-type NameIndex = Map<string, IndexedProfile> & { malformed?: string[] };
+export type NameIndex = Map<string, IndexedProfile> & { malformed?: string[] };
 
 /* -------------------------------------------------------------------------- */
 /* Indexing                                                                    */
@@ -199,7 +199,7 @@ function describeMalformed(index: NameIndex): string {
   return ` Skipped ${malformed.length} unreadable or malformed profile file(s): ${shown}${malformed.length > 5 ? ", ..." : ""}.`;
 }
 
-function flattenData(
+export function flattenData(
   data: Record<string, unknown>,
   index: NameIndex,
   visiting = new Set<string>()

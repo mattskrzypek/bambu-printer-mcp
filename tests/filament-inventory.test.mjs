@@ -14,7 +14,7 @@ const printerModule = new URL("../dist/printers/bambu.js", import.meta.url).href
 const ONE_TRAY = { connected: true, model: "P2S", status: "IDLE",
   ams: { tray_now: "255", ams: [{ id: "0", tray: [{ id: "0", state: 11, tray_info_idx: "GFL99", tray_type: "PLA", tray_color: "FFFFFFFF", remain: -1 }] }] } };
 
-async function inventoryFixture(t, { binary, profiles, slicerType = "bambustudio", override = false, missing = false, invalidDirectory = false, status = ONE_TRAY, colourCodes, tool = "get_printer_filaments", args = {}, userPresets }) {
+async function inventoryFixture(t, { binary, profiles, slicerType = "bambustudio", override = false, missing = false, invalidDirectory = false, status = ONE_TRAY, colourCodes, tool = "get_printer_filaments", args = {}, userPresets, model = "p2s", otherInstall = false }) {
   const root = await trackedMkdtemp(path.join(os.tmpdir(), "bambu-filament-inventory-"));
   const client = new Client({ name: "filament-inventory-test", version: "1" });
   t.after(async () => {
@@ -32,7 +32,7 @@ async function inventoryFixture(t, { binary, profiles, slicerType = "bambustudio
   await fs.writeFile(path.join(filamentDir, "Generic PLA @base.json"), JSON.stringify({ name: "Generic PLA @base", filament_id: "GFL99" }));
   const expectedProfile = path.join(filamentDir, "Generic PLA @BBL P2S.json");
   await fs.writeFile(expectedProfile, JSON.stringify({ name: "Generic PLA @BBL P2S", inherits: "Generic PLA @base" }));
-  const userRoot = path.join(root, "user");
+  const userRoot = otherInstall ? path.join(root, ".config/OrcaSlicer/system/BBL") : path.join(root, "user");
   for (const [relative, data] of Object.entries(userPresets ?? {})) {
     await fs.mkdir(path.dirname(path.join(userRoot, relative)), { recursive: true });
     await fs.writeFile(path.join(userRoot, relative), JSON.stringify(data));
@@ -42,6 +42,7 @@ async function inventoryFixture(t, { binary, profiles, slicerType = "bambustudio
     await fs.writeFile(filamentDir, "not a profile directory");
   }
   const preload = `
+    ${otherInstall ? "delete process.env.BAMBU_SLICER_PROFILE_DIRS;" : ""}
     import { BambuImplementation } from ${JSON.stringify(printerModule)};
     BambuImplementation.prototype.getStatus = async () => (${JSON.stringify(status)});
   `;
@@ -55,10 +56,11 @@ async function inventoryFixture(t, { binary, profiles, slicerType = "bambustudio
       PRINTER_HOST: "127.0.0.1", BAMBU_PRINTER_HOST: "127.0.0.1",
       BAMBU_SERIAL: "TEST_SERIAL", BAMBU_PRINTER_SERIAL: "TEST_SERIAL",
       BAMBU_TOKEN: "TEST_TOKEN", BAMBU_PRINTER_ACCESS_TOKEN: "TEST_TOKEN",
-      BAMBU_MODEL: "p2s", BAMBU_PRINTER_MODEL: "p2s",
+      BAMBU_MODEL: model, BAMBU_PRINTER_MODEL: model,
       SLICER_TYPE: slicerType, SLICER_PATH: executable, BAMBU_STUDIO_PATH: "",
       BAMBU_PROFILES_ROOT: missing ? path.join(root, "missing-profiles") : override ? profilesRoot : "",
       BAMBU_SLICER_PROFILE_DIRS: userPresets ? userRoot : "",
+      ...(otherInstall ? { HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root } : {}),
     },
     stderr: "pipe",
   });
@@ -165,4 +167,49 @@ test("counterpart_propose_filaments reads the live AMS once: Studio's colour nam
     [[0, "A1", "PLA"], [1, "A2", "Sunflower Yellow PLA"], [128, "AMS HT A", "Jade White PLA"]], "128, never 512: print_3mf takes the AMS-HT unit id");
   assert.deepEqual(proposal.mapping, [{ index: 1, slot: 0 }, { index: 2, slot: 128 }]);
   assert.ok(proposal.trays.every(tray => tray.profile), "each spool carries the profile slice_stl takes");
+});
+
+for (const [model, sibling] of [["a1", "A1 mini"], ["h2d", "H2D Pro"]]) {
+  test(`inventory excludes ${sibling} variants for ${model}`, async t => {
+    const { inventory } = await inventoryFixture(t, {
+      binary: "prefix/bin/bambu-studio", profiles: "prefix/share/BambuStudio/profiles",
+      model, status: { ...VENDOR_TRAY, model: model.toUpperCase() },
+      userPresets: { "filament/sibling.json": { ...vendorPreset("0.4"), compatible_printers: [`Bambu Lab ${sibling} 0.4 nozzle`] } },
+    });
+    assert.equal(inventory.trays[0].profile_resolution, "unresolved");
+  });
+}
+
+for (const [parent, expected] of [["P2S", "exact-model-nozzle"], ["A1", "unresolved"], ["missing", "unresolved"], ["cycle", "unresolved"]]) {
+  test(`inventory respects inherited restrictions from ${parent}`, async t => {
+    const { inventory } = await inventoryFixture(t, {
+      binary: "prefix/bin/bambu-studio", profiles: "prefix/share/BambuStudio/profiles", status: VENDOR_TRAY,
+      userPresets: {
+        "filament/child.json": { name: "Child", filament_id: "VND001", inherits: "Parent" },
+        ...parent === "missing" ? {} : { "filament/parent.json": parent === "cycle"
+          ? { name: "Parent", inherits: "Child" }
+          : { name: "Parent", compatible_printers: [`Bambu Lab ${parent} 0.4 nozzle`] } },
+      },
+    });
+    assert.equal(inventory.trays[0].profile_resolution, expected);
+  });
+}
+
+test("inventory ignores other installations when user directories are unset", async t => {
+  const { inventory } = await inventoryFixture(t, {
+    binary: "prefix/bin/bambu-studio", profiles: "prefix/share/BambuStudio/profiles", status: VENDOR_TRAY,
+    otherInstall: true, userPresets: { "filament/unrelated.json": vendorPreset("0.4") },
+  });
+  assert.equal(inventory.trays[0].profile_resolution, "unresolved");
+});
+
+test("inventory honours compatibility supplied by an included filament template", async t => {
+  const { inventory } = await inventoryFixture(t, {
+    binary: "prefix/bin/bambu-studio", profiles: "prefix/share/BambuStudio/profiles", status: VENDOR_TRAY,
+    userPresets: {
+      "filament/child.json": { name: "Child", filament_id: "VND001", include: "A1 only" },
+      "filament/template.json": { name: "A1 only", compatible_printers: ["Bambu Lab A1 0.4 nozzle"] },
+    },
+  });
+  assert.equal(inventory.trays[0].profile_resolution, "unresolved");
 });

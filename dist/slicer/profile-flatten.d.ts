@@ -84,6 +84,15 @@ export interface FlattenOptions {
         wipe_tower_y?: unknown;
     };
 }
+interface IndexedProfile {
+    filePath: string;
+    data: Record<string, unknown>;
+}
+/** Name index plus unreadable JSON files, reported when a name is missing. */
+export type NameIndex = Map<string, IndexedProfile> & {
+    malformed?: string[];
+};
+export declare function flattenData(data: Record<string, unknown>, index: NameIndex, visiting?: Set<string>): Record<string, unknown>;
 /** Resolve bundled machine defaults before choosing process and filament leaves. */
 export declare function resolveBblMachineProfile(profilesRoot: string, machineLeaf: string): Promise<Record<string, unknown>>;
 /** Best-effort extruder count for fallback nozzle_volume_type sizing. */
@@ -102,3 +111,4 @@ export declare function flattenForCli(opts: FlattenOptions): Promise<FlattenedPr
  * Override via BAMBU_PROFILES_ROOT env.
  */
 export declare function detectProfilesRoot(slicerPath?: string, slicerType?: string): string;
+export {};

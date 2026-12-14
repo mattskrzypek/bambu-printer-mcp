@@ -118,7 +118,7 @@ function describeMalformed(index) {
     const shown = malformed.slice(0, 5).map((file) => path.basename(file)).join(", ");
     return ` Skipped ${malformed.length} unreadable or malformed profile file(s): ${shown}${malformed.length > 5 ? ", ..." : ""}.`;
 }
-function flattenData(data, index, visiting = new Set()) {
+export function flattenData(data, index, visiting = new Set()) {
     const parent = data["inherits"];
     const merged = typeof parent === "string" && parent.length > 0
         ? flattenByName(parent, index, visiting)

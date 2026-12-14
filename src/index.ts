@@ -83,7 +83,7 @@ import { SERIAL_MODELS, internalPrintingSupported, externalStorageState, validat
 import { isStatusOnlyModel, statusOnlyDisplayName, statusOnlyModelFromSerial, statusOnlyModelValueMessage } from "./safety/status-only-models.js";
 import { isDualNozzleModel } from "./safety/limits.js";
 import { withPrinterOperation, withPrintSnapshot, uniquePrintName } from "./safety/artifact.js";
-import { detectProfilesRoot } from "./slicer/profile-flatten.js";
+import { detectProfilesRoot, flattenData, type NameIndex } from "./slicer/profile-flatten.js";
 import { profileJsonFiles } from "./slicer/profile-files.js";
 import { bambuPrinterInfo, bambuSliceCapabilities } from "./counterpart/info.js";
 import { DISCOVER_OUTPUT_SCHEMA, discoverBambu } from "./counterpart/discovery.js";
@@ -435,31 +435,41 @@ function colourNames(): ColourNames {
   return names;
 }
 
-/** User filament presets (configured slicer profile directories) indexed by filament_id. */
-function buildUserFilamentIndex(): Map<string, UserFilamentProfile[]> {
+function buildUserFilamentIndex(byName: NameIndex): Map<string, UserFilamentProfile[]> {
   const index = new Map<string, UserFilamentProfile[]>();
+  if (!process.env.BAMBU_SLICER_PROFILE_DIRS) return index;
+  const candidates: { path: string; id: string; preset: Record<string, unknown> }[] = [];
   for (const root of configuredBambuProfileDirs()) {
     let files: string[];
     try {
       files = profileJsonFiles(path.join(root, "filament"));
     } catch {
-      continue; // An unreadable user folder must not hide AMS inventory.
+      continue;
     }
-    for (const filePath of files) {
+    for (const file of files) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-        const filamentId = typeof parsed?.filament_id === "string" ? parsed.filament_id.trim() : "";
-        if (!filamentId) continue;
-        const compatiblePrinters = Array.isArray(parsed?.compatible_printers)
-          ? parsed.compatible_printers.filter((printer: unknown): printer is string => typeof printer === "string")
-          : [];
-        const entries = index.get(filamentId) ?? [];
-        entries.push({ path: filePath, compatiblePrinters });
-        index.set(filamentId, entries);
+        const preset: Record<string, unknown> = JSON.parse(fs.readFileSync(file, "utf8"));
+        const name = typeof preset?.name === "string" ? preset.name.trim() : "";
+        if (name && !byName.has(name)) byName.set(name, { filePath: file, data: preset });
+        const id = typeof preset?.filament_id === "string" ? preset.filament_id.trim() : "";
+        if (id) candidates.push({ path: file, id, preset });
       } catch {
-        // Ignore malformed or non-profile JSON files.
+        // Skip unreadable profiles without hiding the rest of the inventory.
       }
     }
+  }
+  for (const candidate of candidates) {
+    let compatiblePrinters: unknown;
+    try {
+      compatiblePrinters = flattenData(candidate.preset, byName).compatible_printers ?? [];
+    } catch {
+      // A broken inheritance or include chain cannot establish compatibility.
+      continue;
+    }
+    if (!Array.isArray(compatiblePrinters) || !compatiblePrinters.every(value => typeof value === "string")) continue;
+    const entries = index.get(candidate.id) ?? [];
+    entries.push({ path: candidate.path, compatiblePrinters });
+    index.set(candidate.id, entries);
   }
   return index;
 }
@@ -467,14 +477,15 @@ function buildUserFilamentIndex(): Map<string, UserFilamentProfile[]> {
 function buildFilamentProfileIndex(): FilamentProfileIndex {
   const byName = new Map<string, string>();
   const baseNameByFilamentId = new Map<string, string>();
-  const userByFilamentId = buildUserFilamentIndex();
+  const presets: NameIndex = new Map();
+  const finish = () => ({ byName, baseNameByFilamentId, userByFilamentId: buildUserFilamentIndex(presets) });
   let filamentProfileDir: string;
   try {
     const { slicerType, slicerPath } = resolveSlicerConfig(undefined);
     filamentProfileDir = path.join(detectProfilesRoot(slicerPath, slicerType), "BBL", "filament");
   } catch {
     // Profile suggestions are optional; invalid slicer configuration must not hide AMS inventory.
-    return { byName, baseNameByFilamentId, userByFilamentId };
+    return finish();
   }
 
   let profileEntries: string[];
@@ -482,7 +493,7 @@ function buildFilamentProfileIndex(): FilamentProfileIndex {
     profileEntries = fs.readdirSync(filamentProfileDir);
   } catch {
     // Ignore unavailable profile suggestions while keeping live inventory readable.
-    return { byName, baseNameByFilamentId, userByFilamentId };
+    return finish();
   }
 
   for (const entry of profileEntries) {
@@ -498,6 +509,7 @@ function buildFilamentProfileIndex(): FilamentProfileIndex {
 
       if (name) {
         byName.set(name, filePath);
+        presets.set(name, { filePath, data: parsed });
       }
       if (name && filamentId) {
         baseNameByFilamentId.set(filamentId, name);
@@ -507,7 +519,7 @@ function buildFilamentProfileIndex(): FilamentProfileIndex {
     }
   }
 
-  return { byName, baseNameByFilamentId, userByFilamentId };
+  return finish();
 }
 
 function getFilamentProfileIndex(): FilamentProfileIndex {
@@ -534,10 +546,10 @@ function resolveUserFilamentProfile(
 } {
   const preset = bambuModel ? BAMBU_MODEL_PRESETS[bambuModel] : undefined;
   const machineName = preset && nozzleDiameter ? preset(nozzleDiameter) : undefined;
-  const modelPrefix = preset ? preset("0.4").replace(/ 0\.4 nozzle$/, " ") : undefined;
+  const modelName = preset?.("0.4").replace(/ 0\.4 nozzle$/, "");
   const tiers: [UserFilamentProfile[], "exact-model-nozzle" | "model" | "generic"][] = [
     [machineName ? entries.filter(entry => entry.compatiblePrinters.includes(machineName)) : [], "exact-model-nozzle"],
-    [modelPrefix ? entries.filter(entry => entry.compatiblePrinters.some(printer => printer.startsWith(modelPrefix) && printer.endsWith(" nozzle"))) : [], "model"],
+    [modelName ? entries.filter(entry => entry.compatiblePrinters.some(printer => /^(.+) \d+(?:\.\d+)? nozzle$/.exec(printer)?.[1] === modelName)) : [], "model"],
     [entries.filter(entry => entry.compatiblePrinters.length === 0), "generic"],
   ];
   for (const [matches, resolution] of tiers) {
