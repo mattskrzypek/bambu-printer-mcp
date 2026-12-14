@@ -28,7 +28,7 @@ import os from "node:os";
 import path from "path";
 import { createServer as createHttpServer } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
-import { STLManipulator, SLICER_TYPES, normalizeSlicerType, SlicerRunError, } from "./stl/stl-manipulator.js";
+import { STLManipulator, SLICER_TYPES, normalizeSlicerType, SlicerRunError, configuredBambuProfileDirs, } from "./stl/stl-manipulator.js";
 import { BambuNetworkBridge, bridgeSnapshotRoot, describeBambuNetworkPrintError } from "./bambu-network-bridge.js";
 import { assertBambuNativeAvailable, bambuNativeControlsAvailable, bambuNativeUnavailableReason, interruptNativeOperations, validateBambuNativeMetadata, buildBambuNativeFanCommand, buildBambuNativeTemperatureCommand, printWithBambuNative, sendCommandWithBambuNative, uploadWithBambuNative, } from "./bambu-native.js";
 import { importFileViaBambuConnect } from "./bambu-connect.js";
@@ -51,7 +51,8 @@ import { SERIAL_MODELS, internalPrintingSupported, externalStorageState, validat
 import { isStatusOnlyModel, statusOnlyDisplayName, statusOnlyModelFromSerial, statusOnlyModelValueMessage } from "./safety/status-only-models.js";
 import { isDualNozzleModel } from "./safety/limits.js";
 import { withPrinterOperation, withPrintSnapshot, uniquePrintName } from "./safety/artifact.js";
-import { detectProfilesRoot } from "./slicer/profile-flatten.js";
+import { detectProfilesRoot, flattenData } from "./slicer/profile-flatten.js";
+import { profileJsonFiles } from "./slicer/profile-files.js";
 import { bambuPrinterInfo, bambuSliceCapabilities } from "./counterpart/info.js";
 import { DISCOVER_OUTPUT_SCHEMA, discoverBambu } from "./counterpart/discovery.js";
 import { SETUP_FIELDS_OUTPUT_SCHEMA, bambuSetupFields, slicerSetup } from "./counterpart/setup.js";
@@ -345,9 +346,56 @@ function colourNames() {
         colourNamesCache = names;
     return names;
 }
+function buildUserFilamentIndex(byName) {
+    const index = new Map();
+    if (!process.env.BAMBU_SLICER_PROFILE_DIRS)
+        return index;
+    const candidates = [];
+    for (const root of configuredBambuProfileDirs()) {
+        let files;
+        try {
+            files = profileJsonFiles(path.join(root, "filament"));
+        }
+        catch {
+            continue;
+        }
+        for (const file of files) {
+            try {
+                const preset = JSON.parse(fs.readFileSync(file, "utf8"));
+                const name = typeof preset?.name === "string" ? preset.name.trim() : "";
+                if (name && !byName.has(name))
+                    byName.set(name, { filePath: file, data: preset });
+                const id = typeof preset?.filament_id === "string" ? preset.filament_id.trim() : "";
+                if (id)
+                    candidates.push({ path: file, id, preset });
+            }
+            catch {
+                // Skip unreadable profiles without hiding the rest of the inventory.
+            }
+        }
+    }
+    for (const candidate of candidates) {
+        let compatiblePrinters;
+        try {
+            compatiblePrinters = flattenData(candidate.preset, byName).compatible_printers ?? [];
+        }
+        catch {
+            // A broken inheritance or include chain cannot establish compatibility.
+            continue;
+        }
+        if (!Array.isArray(compatiblePrinters) || !compatiblePrinters.every(value => typeof value === "string"))
+            continue;
+        const entries = index.get(candidate.id) ?? [];
+        entries.push({ path: candidate.path, compatiblePrinters });
+        index.set(candidate.id, entries);
+    }
+    return index;
+}
 function buildFilamentProfileIndex() {
     const byName = new Map();
     const baseNameByFilamentId = new Map();
+    const presets = new Map();
+    const finish = () => ({ byName, baseNameByFilamentId, userByFilamentId: buildUserFilamentIndex(presets) });
     let filamentProfileDir;
     try {
         const { slicerType, slicerPath } = resolveSlicerConfig(undefined);
@@ -355,7 +403,7 @@ function buildFilamentProfileIndex() {
     }
     catch {
         // Profile suggestions are optional; invalid slicer configuration must not hide AMS inventory.
-        return { byName, baseNameByFilamentId };
+        return finish();
     }
     let profileEntries;
     try {
@@ -363,7 +411,7 @@ function buildFilamentProfileIndex() {
     }
     catch {
         // Ignore unavailable profile suggestions while keeping live inventory readable.
-        return { byName, baseNameByFilamentId };
+        return finish();
     }
     for (const entry of profileEntries) {
         if (!entry.endsWith(".json"))
@@ -376,6 +424,7 @@ function buildFilamentProfileIndex() {
             const filamentId = typeof parsed?.filament_id === "string" ? parsed.filament_id.trim() : "";
             if (name) {
                 byName.set(name, filePath);
+                presets.set(name, { filePath, data: parsed });
             }
             if (name && filamentId) {
                 baseNameByFilamentId.set(filamentId, name);
@@ -385,7 +434,7 @@ function buildFilamentProfileIndex() {
             // Ignore malformed or non-profile JSON files.
         }
     }
-    return { byName, baseNameByFilamentId };
+    return finish();
 }
 function getFilamentProfileIndex() {
     if (!filamentProfileIndexCache) {
@@ -393,11 +442,33 @@ function getFilamentProfileIndex() {
     }
     return filamentProfileIndexCache;
 }
+/**
+ * Pick among user presets sharing a filament_id by their compatible_printers:
+ * this printer and nozzle first, then this printer at any nozzle, then a preset
+ * that names no printer. A preset made only for other printers is not offered.
+ */
+function resolveUserFilamentProfile(entries, bambuModel, nozzleDiameter) {
+    const preset = bambuModel ? BAMBU_MODEL_PRESETS[bambuModel] : undefined;
+    const machineName = preset && nozzleDiameter ? preset(nozzleDiameter) : undefined;
+    const modelName = preset?.("0.4").replace(/ 0\.4 nozzle$/, "");
+    const tiers = [
+        [machineName ? entries.filter(entry => entry.compatiblePrinters.includes(machineName)) : [], "exact-model-nozzle"],
+        [modelName ? entries.filter(entry => entry.compatiblePrinters.some(printer => /^(.+) \d+(?:\.\d+)? nozzle$/.exec(printer)?.[1] === modelName)) : [], "model"],
+        [entries.filter(entry => entry.compatiblePrinters.length === 0), "generic"],
+    ];
+    for (const [matches, resolution] of tiers) {
+        if (matches.length === 0)
+            continue;
+        const paths = matches.map(entry => entry.path);
+        return { baseName: path.basename(paths[0], ".json"), paths, resolution };
+    }
+    return { baseName: null, paths: [], resolution: "unresolved" };
+}
 function resolveFilamentProfileCandidates(trayInfoIdx, bambuModel, nozzleDiameter) {
     const index = getFilamentProfileIndex();
     const baseName = index.baseNameByFilamentId.get(trayInfoIdx) || null;
     if (!baseName) {
-        return { baseName: null, paths: [], resolution: "unresolved" };
+        return resolveUserFilamentProfile(index.userByFilamentId.get(trayInfoIdx) ?? [], bambuModel, nozzleDiameter);
     }
     const bareName = baseName.replace(/\s*@base$/, "");
     const modelCode = bambuModel ? FILAMENT_MODEL_CODES[bambuModel] : undefined;

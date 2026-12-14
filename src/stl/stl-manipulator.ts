@@ -138,7 +138,7 @@ function isPathLikeExecutable(slicerPath: string): boolean {
   );
 }
 
-function configuredBambuProfileDirs(): string[] {
+export function configuredBambuProfileDirs(): string[] {
   const override = process.env.BAMBU_SLICER_PROFILE_DIRS;
   if (override !== undefined) {
     return override.split(path.delimiter).filter(Boolean).map((dir) => path.resolve(dir));
@@ -737,8 +737,9 @@ export class STLManipulator extends EventEmitter {
       },
     });
     // Standalone files retain their own identity and settings, but still need
-    // the CLI colour/tower fields. Do not discard those required overlays when
-    // choosing the original profile instead of the normalized BBL output.
+    // the CLI colour/tower fields and a `type` (Bambu Studio's GUI saves user
+    // presets without one; the CLI refuses them). Do not discard those required
+    // overlays when choosing the original profile instead of the normalized BBL output.
     const withCliFields = (filePath: string, profile: Record<string, unknown>, flatPath: string, keys: string[]): string => {
       const flattened = readProfile(flatPath);
       const fields = Object.fromEntries(keys.filter(key => flattened[key] !== undefined).map(key => [key, flattened[key]]));
@@ -749,11 +750,11 @@ export class STLManipulator extends EventEmitter {
       settingsArg: [
         needsResolution(machinePath, machine) ? flat.machinePath : machinePath,
         needsResolution(processPath, processProfile) ? flat.processPath
-          : withCliFields(processPath, processProfile, flat.processPath, ['wipe_tower_x', 'wipe_tower_y']),
+          : withCliFields(processPath, processProfile, flat.processPath, ['type', 'wipe_tower_x', 'wipe_tower_y']),
       ].join(';'),
       filamentPaths: filaments.map((profile, i) =>
         needsResolution(bundle.filamentPaths[i], profile) ? flat.filamentPaths[i]
-          : withCliFields(bundle.filamentPaths[i], profile, flat.filamentPaths[i], ['filament_colour'])),
+          : withCliFields(bundle.filamentPaths[i], profile, flat.filamentPaths[i], ['type', 'filament_colour'])),
     };
   }
 

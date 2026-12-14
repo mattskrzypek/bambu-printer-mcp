@@ -12,6 +12,8 @@ permissions:
 
 jobs:
   publish:
+    # Only the upstream repository may publish.
+    if: github.repository_id == '1182828832'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

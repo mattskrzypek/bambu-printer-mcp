@@ -118,7 +118,7 @@ function describeMalformed(index) {
     const shown = malformed.slice(0, 5).map((file) => path.basename(file)).join(", ");
     return ` Skipped ${malformed.length} unreadable or malformed profile file(s): ${shown}${malformed.length > 5 ? ", ..." : ""}.`;
 }
-function flattenData(data, index, visiting = new Set()) {
+export function flattenData(data, index, visiting = new Set()) {
     const parent = data["inherits"];
     const merged = typeof parent === "string" && parent.length > 0
         ? flattenByName(parent, index, visiting)
@@ -461,6 +461,12 @@ function normalizeForCli(flat, kind, leafName) {
     // CLI's system_name resolution lands on the right value.
     // (See note further down for why this matters.)
     flat["inherits"] = leafName;
+    // Bambu Studio's GUI saves user presets without `type` (it infers the kind
+    // from the folder). A preset with no inherits chain then reaches the CLI
+    // without one, and the CLI refuses it as "unknown config type".
+    if (typeof flat["type"] !== "string" || flat["type"].length === 0) {
+        flat["type"] = kind;
+    }
     // Identity field. The CLI sets this internally, but we mirror it for
     // consistency with what the GUI's project_settings.config emits.
     switch (kind) {

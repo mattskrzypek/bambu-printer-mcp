@@ -98,7 +98,7 @@ interface IndexedProfile {
 }
 
 /** Name index plus unreadable JSON files, reported when a name is missing. */
-type NameIndex = Map<string, IndexedProfile> & { malformed?: string[] };
+export type NameIndex = Map<string, IndexedProfile> & { malformed?: string[] };
 
 /* -------------------------------------------------------------------------- */
 /* Indexing                                                                    */
@@ -199,7 +199,7 @@ function describeMalformed(index: NameIndex): string {
   return ` Skipped ${malformed.length} unreadable or malformed profile file(s): ${shown}${malformed.length > 5 ? ", ..." : ""}.`;
 }
 
-function flattenData(
+export function flattenData(
   data: Record<string, unknown>,
   index: NameIndex,
   visiting = new Set<string>()
@@ -597,6 +597,12 @@ function normalizeForCli(
   // CLI's system_name resolution lands on the right value.
   // (See note further down for why this matters.)
   flat["inherits"] = leafName;
+  // Bambu Studio's GUI saves user presets without `type` (it infers the kind
+  // from the folder). A preset with no inherits chain then reaches the CLI
+  // without one, and the CLI refuses it as "unknown config type".
+  if (typeof flat["type"] !== "string" || flat["type"].length === 0) {
+    flat["type"] = kind;
+  }
   // Identity field. The CLI sets this internally, but we mirror it for
   // consistency with what the GUI's project_settings.config emits.
   switch (kind) {

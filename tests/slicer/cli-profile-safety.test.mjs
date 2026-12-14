@@ -330,7 +330,7 @@ test('standalone custom process and filament settings survive alongside a resolv
   assert.equal(JSON.parse(await fs.readFile(processFile, 'utf8')).wall_loops, '9');
   assert.deepEqual(JSON.parse(await fs.readFile((await f.loaded())[0], 'utf8')), {
     name: 'Standalone filament', from: 'User', filament_type: ['PETG'], nozzle_temperature: ['250'],
-    filament_colour: ['#00AE42'],
+    type: 'filament', filament_colour: ['#00AE42'],
   });
 });
 
@@ -676,7 +676,7 @@ test('standalone filament overrides receive positional colours without replacing
   assert.equal(loaded.length, 2);
   assert.notEqual(loaded[0], loaded[1]);
   for (const [i, colour] of ['#161616', '#FFFFFF'].entries()) {
-    assert.deepEqual(JSON.parse(await fs.readFile(loaded[i], 'utf8')), { ...original, filament_colour: [colour] });
+    assert.deepEqual(JSON.parse(await fs.readFile(loaded[i], 'utf8')), { ...original, type: 'filament', filament_colour: [colour] });
   }
   assert.deepEqual(JSON.parse(await fs.readFile(filament, 'utf8')), original);
 });

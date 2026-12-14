@@ -81,6 +81,8 @@ jobs:
         run: node --test tests/mcpb-packaging.test.mjs
 
   publish-asset:
+    # Only the upstream repository may publish.
+    if: github.repository_id == '1182828832'
     needs: verify-desktop
     runs-on: ubuntu-latest
     permissions:
